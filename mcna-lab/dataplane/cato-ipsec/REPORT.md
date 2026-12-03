@@ -3,6 +3,12 @@
 Lab: Aviatrix transit and spokes in Azure Central India, connected to Cato Networks with IPsec IKEv2
 and BGP. Tests ran on 2026-11-24 and are logged in the "Test log" of [README.md](README.md).
 
+> **Correction (2026-12-01):** the Cato account lists only two allocated public IPs and **both are in the
+> same PoP, Mumbai** (`Mumbai - 113.30.136.81` and `Mumbai - 113.30.136.22`). What this report calls
+> "PoP 1" and "PoP 2" are therefore two public IPs of the same Mumbai PoP, not two different PoPs.
+> Read "both PoPs" as "both public IPs". The findings below stand for that setup. A test across
+> genuinely different PoPs (a different pair for the spoke and for the transit) is planned as session 2.
+
 ## Summary
 
 - **Non-working design:** both Aviatrix devices (the transit and the MyApp2 spoke) connect to **both**
@@ -17,8 +23,9 @@ and BGP. Tests ran on 2026-11-24 and are logged in the "Test log" of [README.md]
   a gateway being up or down, or the VM itself. The loss happens after the VM and depends on the
   source IP and target, which points at how Cato handles flows when two PoPs are connected. This
   report shows which design works; it does not prove Cato's internal reason.
-- **Fix, keeping both PoPs:** raise the Cato BGP peer metric of the **transit site's PoP 2 peers** to 200
-  (`transit_bgp_peers.tf`, default `transit_pop2_peer_metric = 200`). The full HA mesh on both devices
+- **Fix, keeping both PoPs (Cato-side setting):** in Cato, raise the BGP peer metric of the **transit
+  site's PoP 2 peers** to 200 (no Aviatrix change; in this lab set through the Cato Terraform provider in
+  `transit_bgp_peers.tf`, default `transit_pop2_peer_metric = 200`). The full HA mesh on both devices
   then passes every probe (test G).
 
 ## Topology (both designs)
@@ -118,10 +125,14 @@ to 10.10.0.36 and every source to 10.10.0.52.
 Hypothesis: with the transit on both PoPs, Cato spreads inbound flows to the transit's own addresses over
 all four of the site's BGP peers (all with metric 100), while the transit answers via PoP 1 (shorter AS
 path). A flow can then enter on PoP 2 and be answered on PoP 1, and Cato drops that asymmetric return.
-Change: the two Cato BGP peers of the transit site that belong to PoP 2 (peer IPs 192.168.20.9 and
-192.168.20.13) get a higher metric (200 instead of 100; Cato prefers the lower metric), so Cato sends
-traffic to the transit through PoP 1 and keeps PoP 2 as a backup. Managed in `transit_bgp_peers.tf`
-(variable `transit_pop2_peer_metric`); the four existing peers were imported with no differences.
+**Change (on the Cato side only):** on the Cato site of the transit (`azure-central-india`, id 228022),
+edit the **BGP peer settings in Cato** for the two peers that belong to PoP 2 (peer IPs 192.168.20.9 and
+192.168.20.13) and set their **metric** to 200 instead of 100 (Cato prefers the lower metric). Cato then
+sends traffic to the transit through PoP 1 and keeps PoP 2 as a backup. **Nothing changes on the
+Aviatrix gateways or connections.** In this lab the Cato setting is managed with Terraform through the
+Cato provider (`cato_bgp_peer` in `transit_bgp_peers.tf`, variable `transit_pop2_peer_metric`); the
+four existing peers were imported with no differences. It can equally be set by hand in the Cato
+Management Application.
 
 | Design | Transit | MyApp2 spoke | Cato metric of the transit's PoP 2 peers | Transit-gateway pings |
 |---|---|---|---|---|
@@ -143,7 +154,7 @@ the transit and on the spoke, plus the fix) and it works: last ~47 checks per pr
 | Stop the transit HA gateway (no choice of transit tunnel) | The same sources still failed. |
 | Stop the MyApp2 HA spoke gateway | The same sources still failed. |
 | Asymmetric paths between PoPs or between gateways (earlier tests) | Did not break ICMP or TCP connects. |
-| Prepend or Cato peer metric to steer the PoP | Does not change Cato's choice. |
+| Prepend on the Aviatrix side, or a Cato peer metric, to change which PoP the **spoke** sends out through | No effect on the routes Cato advertises to the Aviatrix gateways (same AS path and preference). Note: this was an earlier, narrower test. The metric set **on the Cato peers of the transit site** (see "The fix") does change the behavior seen for the transit. |
 
 ## Conclusion and caveats
 

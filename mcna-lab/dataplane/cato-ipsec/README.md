@@ -151,6 +151,9 @@ gateway, all AS 65111.
 - Cato calls should run one at a time: set `TFE_PARALLELISM=1` on the workspace if Cato
   operations fail.
 
+> Note (2026-12-01): "PoP 1" and "PoP 2" in this log are the two allocated Cato public IPs, which are both in the
+> Mumbai PoP (see REPORT.md). Session 2 is planned with distinct PoPs.
+
 ## Test log (2026-11-23 / 24)
 
 Lab tests run against this setup. Sources: Gatus VMs in MyApp1, a continuous ping from a WSL2
@@ -163,7 +166,7 @@ TCP 22 on 10.10.6.132 every 10 s.
 | 1 | IPsec IKEv2 + BGP, transit and MyApp2 spoke, both PoPs | Works once the PSK is identical on both ends. A PSK mismatch kept the transit tunnels down for a while. |
 | 2 | Ping from on-prem to the MyApp2 VM | SSH worked while ping failed; cause not confirmed. It cleared after rebuilds with matching PSKs. |
 | 3 | Continuous ping, about 76 min | About 0.6% loss on the gateways: single pings missed on all targets at once (shared events, about every 40 s at times). Paths flip between the two transit and two spoke gateways, i.e. active/active at the gateways. |
-| 4 | Make a PoP primary/backup (AS-path prepend, Cato BGP peer metric) | Cato already treats the secondary PoP as the backup by itself (extra AS on its routes). Our prepend is not visible to Cato's routes (Cato re-originates them as AS 65111); the metric arrives as BGP MED but does not steer Cato's choice. |
+| 4 | Make a PoP primary/backup from the Aviatrix side (AS-path prepend) or with a Cato BGP peer metric on the spoke site | Cato already treats the secondary PoP as the backup by itself (extra AS on its routes). Our prepend is not visible to Cato's routes (Cato re-originates them as AS 65111); the metric arrives as BGP MED on the Aviatrix side but did not change what the spoke prefers. Later (rows 20 and 21) the metric **on the Cato peers of the transit site** turned out to matter for the transit. |
 | 5 | Asymmetric PoPs (transit on PoP 2, spoke on PoP 1) | About 70 s outage while the transit re-converged, then clean; no loss from the asymmetry itself. |
 | 6 | Asymmetric gateways, same PoP (in via the spoke HA gateway, out via the primary) | 7 of 18 probes took it, 0 failures. The VM route table always sends replies to the primary gateway. |
 | 7 | DCF stateful test: permit Gatus to MyApp2, explicit deny on the reply direction | 0 denies and 0 failures even with the asymmetric path. Not conclusive: the check that the deny rule works for a new connection was not done. |
@@ -179,7 +182,7 @@ TCP 22 on 10.10.6.132 every 10 s.
 | 17 | Report with both designs, exact settings and tables | [REPORT.md](REPORT.md). |
 | 18 | **Test C**: transit on PoP 1 only, spoke still on both PoPs (HA mesh) | **Works**: last 50 checks (18:59:08 to 19:07:28 UTC) transit group 600/600, spoke group 2299/2300. |
 | 19 | **Test D**: transit on both PoPs (HA mesh), spoke on PoP 1 only | **Fails like the original**: last ~47 checks (19:16:30 to 19:24:16 UTC) transit group 186/559 (m2src1 and m2src6 0/46 to 10.10.0.36, all sources 0/47 to 10.10.0.52), spoke group 2148/2148. **The trigger is the transit being connected to both PoPs; the spoke does not matter.** |
-| 20 | **Test F, the fix**: transit on both PoPs, but Cato BGP peers of the transit site for PoP 2 (192.168.20.9, .13) set to metric 200 (imported into TF, `transit_bgp_peers.tf`); spoke on PoP 1 only | **Works with both PoPs up**: last 50 checks (19:31:54 to 19:40:13 UTC) transit group 600/600, spoke group 2300/2300, zero failures after settling. Hypothesis: with equal metrics Cato spreads inbound flows over all 4 transit peers (both PoPs) while the transit answers via PoP 1; a flow entering on PoP 2 and answered on PoP 1 is dropped. |
+| 20 | **Test F, the fix**: transit on both PoPs, but with the **Cato-side** BGP peers of the transit site for PoP 2 (192.168.20.9, .13) set to metric 200 (imported into TF, `transit_bgp_peers.tf`); spoke on PoP 1 only | **Works with both PoPs up**: last 50 checks (19:31:54 to 19:40:13 UTC) transit group 600/600, spoke group 2300/2300, zero failures after settling. Hypothesis: with equal metrics Cato spreads inbound flows over all 4 transit peers (both PoPs) while the transit answers via PoP 1; a flow entering on PoP 2 and answered on PoP 1 is dropped. |
 | 21 | **Test G**: full target design, transit and spoke both on HA mesh plus the metric 200 fix | **Works**: 19:46:30 to 19:54:26 UTC, transit group 569/569, spoke group 2187/2189 (two isolated single missed pings). This is the recommended design. Raw data: `~/cato-ping/sample_G_*.json`. |
 
 Takeaways:
@@ -213,3 +216,12 @@ instances, grouped `transit` (ICMP to the transit gateways) and `spoke` (everyth
 - Raw notes and timestamps: `~/cato-ping/events.log` on the WSL2 host (not in the repo).
 - The fleet was destroyed after the tests (`enable_gatus_fleet = false`, default); set it to `true` in the
   `aviatrix-shared-spoke` workspace to recreate it. The temporary DCF rules are off as well.
+
+## Session 2 (2026-12-01)
+
+Spoke and transit on different PoPs, AS-path prepend instead of the Cato metric: see [SESSION2.md](SESSION2.md).
+**Working config: prepend (3x own AS) on the backup PoP only, on both sides; never on the primary PoP** (that breaks ICMP
+to the transit gateways' own IPs). Transit Singapore + Dubai, spoke Mumbai + Chennai.
+With the 4th Cato IP the transit was tested on two distinct PoPs too: backup-only prepend and no prepend pass every probe,
+prepend on the primary PoP fails (see the summary table in SESSION2.md). New Delhi was unstable that day (BGP flapping on
+Cato's side), so the transit uses Singapore + Dubai.

@@ -39,12 +39,6 @@ variable "cato_native_network_range" {
   default     = "10.10.6.0/23"
 }
 
-variable "cato_pop_ips" {
-  description = "Public IPs of the two Cato PoPs (primary, secondary)"
-  type        = list(string)
-  default     = ["113.30.136.81", "113.30.136.22"]
-}
-
 variable "cato_asn" {
   type    = number
   default = 65111
@@ -54,24 +48,6 @@ variable "cato_transit_site_name" {
   description = "Existing Cato IPsec site holding the tunnels to the Aviatrix transit (imported, never changed)"
   type        = string
   default     = "azure-central-india"
-}
-
-variable "metric_primary" {
-  description = "Cato BGP peer metric for the primary PoP (lower is preferred)"
-  type        = number
-  default     = 100
-}
-
-variable "metric_backup" {
-  description = "Cato BGP peer metric for the backup PoP (lower is preferred)"
-  type        = number
-  default     = 100
-}
-
-variable "peer_metric_overrides" {
-  description = "Per Cato BGP peer metric override (50-255, lower preferred). Keys: primary-0 = spoke primary GW, primary-1 = spoke HA GW (PoP 1); secondary-0/1 for PoP 2. Asymmetry test: HA GW preferred for ingress."
-  type        = map(number)
-  default     = {}
 }
 
 variable "enable_dcf_stateful_test" {
@@ -86,14 +62,40 @@ variable "enable_dcf_allweb_rule" {
   default     = false
 }
 
-variable "single_pop_transit" {
-  description = "Test switch: connect the Aviatrix transit to Cato PoP 1 only (no backup peer, 2 tunnels) instead of the HA full mesh"
-  type        = bool
-  default     = false
+# ---- Session 2: spoke and transit never share a PoP. Each device connects to the Cato public IPs
+# ---- listed here, one connection per PoP (1st = primary PoP, next = backup PoP).
+variable "spoke_pop_ips" {
+  description = "Cato public IPs (one per PoP) the MyApp2 spoke connects to; 1st is the primary PoP"
+  type        = list(string)
+  default     = ["113.30.136.81", "113.30.132.26"] # Mumbai, Chennai
 }
 
-variable "single_pop_spoke" {
-  description = "Test switch: connect the MyApp2 spoke to Cato PoP 1 only (no backup peer, 2 tunnels) instead of the HA full mesh"
-  type        = bool
-  default     = false
+variable "transit_pop_ips" {
+  description = "Cato public IPs (one per PoP) the transit connects to; must be different PoPs than the spoke's"
+  type        = list(string)
+  default     = ["113.30.135.85", "140.82.197.201"] # Singapore (primary), Dubai (backup). New Delhi flapped, released.
+}
+
+variable "spoke_backup_prepend" {
+  description = "AS path prepended by the spoke on every backup-PoP connection (all but the first PoP)"
+  type        = list(string)
+  default     = ["65012", "65012", "65012"]
+}
+
+variable "transit_backup_prepend" {
+  description = "AS path prepended by the transit on every backup-PoP connection (all but the first PoP)"
+  type        = list(string)
+  default     = ["65007", "65007", "65007"]
+}
+
+variable "spoke_primary_prepend" {
+  description = "AS path prepended by the spoke on the connection to its FIRST (primary) PoP (test of the inverted preference)"
+  type        = list(string)
+  default     = []
+}
+
+variable "transit_primary_prepend" {
+  description = "AS path prepended by the transit on the connection to its FIRST (primary) PoP (test of the inverted preference)"
+  type        = list(string)
+  default     = []
 }

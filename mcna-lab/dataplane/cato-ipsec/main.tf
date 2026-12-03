@@ -1,3 +1,8 @@
+# Session 2 design: the MyApp2 spoke and the transit never use the same Cato PoP.
+# Each device connects (both of its gateways, 2 tunnels) to one Cato public IP per PoP, with one
+# Aviatrix connection per PoP so that an AS-path prepend can be set on the backup PoP only.
+# Cato metrics stay at their default (100). One PSK variable for everything.
+
 data "dns_a_record_set" "controller_ip" {
   host = var.controller_fqdn
 }
@@ -13,7 +18,7 @@ data "tfe_outputs" "spoke" {
 }
 
 data "cato_allocatedIp" "pops" {
-  name_filter = var.cato_pop_ips
+  name_filter = distinct(concat(var.spoke_pop_ips, var.transit_pop_ips))
 }
 
 data "cato_siteLocation" "pune" {
@@ -34,47 +39,46 @@ data "cato_siteLocation" "pune" {
 locals {
   spoke = nonsensitive(data.tfe_outputs.spoke.values.spoke_app2.spoke_gateway)
 
-  # Cato allocated IP id per PoP public IP
+  # Cato allocated IP id per public IP
   pop_id = { for i in data.cato_allocatedIp.pops.items : i.name => i.id }
 
-  # Tunnel /30s: next free after 192.168.20.0-15 used by the transit tunnels.
-  # site = Aviatrix spoke side, cato = Cato side (first / second usable host).
-  tunnels = {
-    primary = {
-      pop = var.cato_pop_ips[0]
-      gw = [
-        { spoke_ip = local.spoke.eip, site = "192.168.20.17", cato = "192.168.20.18" },
-        { spoke_ip = local.spoke.ha_eip, site = "192.168.20.21", cato = "192.168.20.22" },
-      ]
-    }
-    secondary = {
-      pop = var.cato_pop_ips[1]
-      gw = [
-        { spoke_ip = local.spoke.eip, site = "192.168.20.25", cato = "192.168.20.26" },
-        { spoke_ip = local.spoke.ha_eip, site = "192.168.20.29", cato = "192.168.20.30" },
-      ]
-    }
-  }
-}
-
-# ------------------------------------------------- Existing Cato site (TRANSIT)
-# Imported site 228022: its IPsec tunnels to the Aviatrix transit are managed here.
-# Name, location, range and type stay as they are in Cato (ignored). Cato allows at most
-# 3 tunnels per PoP group, so the spoke has its own site below.
-locals {
-  # Tunnels from the transit gateways (site = Aviatrix side, cato = Cato side)
-  transit_tunnels = {
-    primary = [
+  # Tunnel /30s (site = Aviatrix side, cato = Cato side). Index 0 = primary PoP, 1 = backup PoP.
+  spoke_tunnel_plan = [
+    [
+      { public_site_ip = local.spoke.eip, site = "192.168.20.17", cato = "192.168.20.18" },
+      { public_site_ip = local.spoke.ha_eip, site = "192.168.20.21", cato = "192.168.20.22" },
+    ],
+    [
+      { public_site_ip = local.spoke.eip, site = "192.168.20.25", cato = "192.168.20.26" },
+      { public_site_ip = local.spoke.ha_eip, site = "192.168.20.29", cato = "192.168.20.30" },
+    ],
+  ]
+  transit_tunnel_plan = [
+    [
       { public_site_ip = "135.13.176.96", site = "192.168.20.1", cato = "192.168.20.2" },
       { public_site_ip = "20.204.189.186", site = "192.168.20.5", cato = "192.168.20.6" },
-    ]
-    secondary = [
+    ],
+    [
       { public_site_ip = "135.13.176.96", site = "192.168.20.9", cato = "192.168.20.10" },
       { public_site_ip = "20.204.189.186", site = "192.168.20.13", cato = "192.168.20.14" },
-    ]
+    ],
+  ]
+
+  # One group per PoP actually used: { pop = public IP, gw = [tunnels] }
+  spoke_groups   = [for i, ip in var.spoke_pop_ips : { pop = ip, gw = local.spoke_tunnel_plan[i] }]
+  transit_groups = [for i, ip in var.transit_pop_ips : { pop = ip, gw = local.transit_tunnel_plan[i] }]
+
+  ike_algo = {
+    cipher    = "AES_CBC_256"
+    dh_group  = "DH_14_MODP2048"
+    integrity = "SHA256"
+    prf       = "SHA256"
   }
 }
 
+# ------------------------------------------------- Cato site of the TRANSIT (id 228022, imported)
+# Name, location, range and type stay as they are in Cato (ignored). The label `spoke` is historical
+# (kept to avoid a state move); this is the transit's site.
 resource "cato_ipsec_site" "spoke" {
   name                 = var.cato_transit_site_name
   site_type            = "CLOUD_DC"
@@ -90,21 +94,11 @@ resource "cato_ipsec_site" "spoke" {
 
   ipsec = {
     connection_mode = "BIDIRECTIONAL"
-    init_message = {
-      cipher    = "AES_CBC_256"
-      dh_group  = "DH_14_MODP2048"
-      integrity = "SHA256"
-      prf       = "SHA256"
-    }
-    auth_message = {
-      cipher    = "AES_CBC_256"
-      dh_group  = "DH_14_MODP2048"
-      integrity = "SHA256"
-      prf       = "SHA256"
-    }
+    init_message    = local.ike_algo
+    auth_message    = local.ike_algo
     primary = {
-      public_cato_ip_id = local.pop_id[local.tunnels.primary.pop]
-      tunnels = [for t in local.transit_tunnels.primary : {
+      public_cato_ip_id = local.pop_id[local.transit_groups[0].pop]
+      tunnels = [for t in local.transit_groups[0].gw : {
         public_site_ip  = t.public_site_ip
         private_cato_ip = t.cato
         private_site_ip = t.site
@@ -112,16 +106,16 @@ resource "cato_ipsec_site" "spoke" {
         last_mile_bw    = { downstream = 100, upstream = 100 }
       }]
     }
-    secondary = {
-      public_cato_ip_id = local.pop_id[local.tunnels.secondary.pop]
-      tunnels = [for t in local.transit_tunnels.secondary : {
+    secondary = length(local.transit_groups) > 1 ? {
+      public_cato_ip_id = local.pop_id[local.transit_groups[1].pop]
+      tunnels = [for t in local.transit_groups[1].gw : {
         public_site_ip  = t.public_site_ip
         private_cato_ip = t.cato
         private_site_ip = t.site
         psk             = var.cato_ipsec_psk
         last_mile_bw    = { downstream = 100, upstream = 100 }
       }]
-    }
+    } : null
   }
 
   lifecycle {
@@ -129,7 +123,7 @@ resource "cato_ipsec_site" "spoke" {
   }
 }
 
-# ---------------------------------------------------- New Cato site (MyApp2 spoke)
+# ---------------------------------------------------- Cato site of the MyApp2 SPOKE (id 229555)
 resource "cato_ipsec_site" "myapp2" {
   name                 = var.cato_site_name
   site_type            = "CLOUD_DC"
@@ -145,47 +139,37 @@ resource "cato_ipsec_site" "myapp2" {
 
   ipsec = {
     connection_mode = "BIDIRECTIONAL"
-    init_message = {
-      cipher    = "AES_CBC_256"
-      dh_group  = "DH_14_MODP2048"
-      integrity = "SHA256"
-      prf       = "SHA256"
-    }
-    auth_message = {
-      cipher    = "AES_CBC_256"
-      dh_group  = "DH_14_MODP2048"
-      integrity = "SHA256"
-      prf       = "SHA256"
-    }
+    init_message    = local.ike_algo
+    auth_message    = local.ike_algo
     primary = {
-      public_cato_ip_id = local.pop_id[local.tunnels.primary.pop]
-      tunnels = [for t in local.tunnels.primary.gw : {
-        public_site_ip  = t.spoke_ip
+      public_cato_ip_id = local.pop_id[local.spoke_groups[0].pop]
+      tunnels = [for t in local.spoke_groups[0].gw : {
+        public_site_ip  = t.public_site_ip
         private_cato_ip = t.cato
         private_site_ip = t.site
         psk             = var.cato_ipsec_psk
         last_mile_bw    = { downstream = 100, upstream = 100 }
       }]
     }
-    secondary = {
-      public_cato_ip_id = local.pop_id[local.tunnels.secondary.pop]
-      tunnels = [for t in local.tunnels.secondary.gw : {
-        public_site_ip  = t.spoke_ip
+    secondary = length(local.spoke_groups) > 1 ? {
+      public_cato_ip_id = local.pop_id[local.spoke_groups[1].pop]
+      tunnels = [for t in local.spoke_groups[1].gw : {
+        public_site_ip  = t.public_site_ip
         private_cato_ip = t.cato
         private_site_ip = t.site
         psk             = var.cato_ipsec_psk
         last_mile_bw    = { downstream = 100, upstream = 100 }
       }]
-    }
+    } : null
   }
 }
 
-# One BGP peer per tunnel (peer_ip = Aviatrix side of the tunnel)
+# One Cato BGP peer per tunnel of the spoke (peer_ip = Aviatrix side). Default metric.
 resource "cato_bgp_peer" "spoke" {
   for_each = {
     for p in flatten([
-      for grp, v in local.tunnels : [
-        for idx, t in v.gw : { key = "${grp}-${idx}", ip = t.site }
+      for gi, g in local.spoke_groups : [
+        for idx, t in g.gw : { key = "${gi == 0 ? "primary" : "secondary"}-${idx}", ip = t.site }
       ]
     ]) : p.key => p.ip
   }
@@ -196,7 +180,7 @@ resource "cato_bgp_peer" "spoke" {
   peer_asn       = 65012
   peer_ip        = each.value
   default_action = "ACCEPT"
-  metric         = lookup(var.peer_metric_overrides, each.key, startswith(each.key, "primary") ? var.metric_primary : var.metric_backup)
+  metric         = 100
 
   advertise_all_routes    = true
   advertise_default_route = false
@@ -207,56 +191,50 @@ resource "cato_bgp_peer" "spoke" {
 }
 
 # ------------------------------------------------------------ Aviatrix side
-# One HA (full mesh) connection per Aviatrix device: PoP 1 is the primary remote peer, PoP 2 the
-# backup remote peer. With HA gateways, ActiveMesh builds a tunnel from each gateway to each
-# peer (4 tunnels per connection). Same PSK variable for everything.
+# One connection per PoP (both gateways of the device = 2 tunnels). The backup PoP's connection
+# carries an AS-path prepend; the primary PoP's does not.
+resource "aviatrix_spoke_external_device_conn" "cato" {
+  for_each = { for gi, g in local.spoke_groups : tostring(gi) => g }
 
-resource "aviatrix_spoke_external_device_conn" "cato_ha" {
   vpc_id            = local.spoke.vpc_id
   gw_name           = local.spoke.gw_name
-  connection_name   = "Cato-MyApp2"
+  connection_name   = "Cato-MyApp2-pop${tonumber(each.key) + 1}"
   connection_type   = "bgp"
   tunnel_protocol   = "IPSEC"
   enable_ikev2      = true
   bgp_local_as_num  = "65012"
   bgp_remote_as_num = tostring(var.cato_asn)
 
-  remote_gateway_ip  = local.tunnels.primary.pop
-  local_tunnel_cidr  = join(",", [for t in local.tunnels.primary.gw : "${t.site}/30"])
-  remote_tunnel_cidr = join(",", [for t in local.tunnels.primary.gw : "${t.cato}/30"])
+  remote_gateway_ip  = each.value.pop
+  local_tunnel_cidr  = join(",", [for t in each.value.gw : "${t.site}/30"])
+  remote_tunnel_cidr = join(",", [for t in each.value.gw : "${t.cato}/30"])
   pre_shared_key     = var.cato_ipsec_psk
+  ha_enabled         = false
 
-  ha_enabled                = !var.single_pop_spoke
-  backup_remote_gateway_ip  = var.single_pop_spoke ? null : local.tunnels.secondary.pop
-  backup_bgp_remote_as_num  = var.single_pop_spoke ? null : tostring(var.cato_asn)
-  backup_local_tunnel_cidr  = var.single_pop_spoke ? null : join(",", [for t in local.tunnels.secondary.gw : "${t.site}/30"])
-  backup_remote_tunnel_cidr = var.single_pop_spoke ? null : join(",", [for t in local.tunnels.secondary.gw : "${t.cato}/30"])
-  backup_pre_shared_key     = var.single_pop_spoke ? null : var.cato_ipsec_psk
+  prepend_as_path = tonumber(each.key) > 0 ? (length(var.spoke_backup_prepend) > 0 ? var.spoke_backup_prepend : null) : (length(var.spoke_primary_prepend) > 0 ? var.spoke_primary_prepend : null)
 
   depends_on = [cato_ipsec_site.myapp2]
 }
 
-resource "aviatrix_transit_external_device_conn" "cato_ha" {
+resource "aviatrix_transit_external_device_conn" "cato" {
+  for_each = { for gi, g in local.transit_groups : tostring(gi) => g }
+
   vpc_id            = data.tfe_outputs.dataplane.values.transit_we.transit_gateway.vpc_id
   gw_name           = data.tfe_outputs.dataplane.values.transit_we.transit_gateway.gw_name
-  connection_name   = "Cato"
+  connection_name   = "Cato-pop${tonumber(each.key) + 1}"
   connection_type   = "bgp"
   tunnel_protocol   = "IPSEC"
   enable_ikev2      = true
   bgp_local_as_num  = "65007"
   bgp_remote_as_num = tostring(var.cato_asn)
 
-  remote_gateway_ip  = local.tunnels.primary.pop
-  local_tunnel_cidr  = join(",", [for t in local.transit_tunnels.primary : "${t.site}/30"])
-  remote_tunnel_cidr = join(",", [for t in local.transit_tunnels.primary : "${t.cato}/30"])
+  remote_gateway_ip  = each.value.pop
+  local_tunnel_cidr  = join(",", [for t in each.value.gw : "${t.site}/30"])
+  remote_tunnel_cidr = join(",", [for t in each.value.gw : "${t.cato}/30"])
   pre_shared_key     = var.cato_ipsec_psk
+  ha_enabled         = false
 
-  ha_enabled                = !var.single_pop_transit
-  backup_remote_gateway_ip  = var.single_pop_transit ? null : local.tunnels.secondary.pop
-  backup_bgp_remote_as_num  = var.single_pop_transit ? null : tostring(var.cato_asn)
-  backup_local_tunnel_cidr  = var.single_pop_transit ? null : join(",", [for t in local.transit_tunnels.secondary : "${t.site}/30"])
-  backup_remote_tunnel_cidr = var.single_pop_transit ? null : join(",", [for t in local.transit_tunnels.secondary : "${t.cato}/30"])
-  backup_pre_shared_key     = var.single_pop_transit ? null : var.cato_ipsec_psk
+  prepend_as_path = tonumber(each.key) > 0 ? (length(var.transit_backup_prepend) > 0 ? var.transit_backup_prepend : null) : (length(var.transit_primary_prepend) > 0 ? var.transit_primary_prepend : null)
 
   depends_on = [cato_ipsec_site.spoke]
 }
