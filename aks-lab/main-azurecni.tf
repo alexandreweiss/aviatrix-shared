@@ -10,7 +10,7 @@ resource "azurerm_resource_group" "aks-lab-rg" {
 resource "azurerm_virtual_network" "vnet" {
   count = var.aks_cluster_qty
 
-  address_space       = [var.vnet_address_space[count.index].infra_cidr, var.vnet_address_space[count.index].pod_cidr]
+  address_space       = concat([var.vnet_address_space[count.index].infra_cidr, var.vnet_address_space[count.index].pod_cidr], count.index == 0 && var.enable_cilium_cluster ? [var.cilium_pod_cidr] : [])
   location            = var.azure_r1_location
   name                = "aks-lab-${count.index}-vn"
   resource_group_name = azurerm_resource_group.aks-lab-rg[count.index].name
@@ -35,6 +35,20 @@ resource "azurerm_subnet" "gw-subnet" {
   name                 = "gw-subnet"
   resource_group_name  = azurerm_resource_group.aks-lab-rg[count.index].name
   virtual_network_name = azurerm_virtual_network.vnet[count.index].name
+}
+
+# Azure Subnet Creation for AKS - PODs (non routable pod CIDR, second VNet address space)
+resource "azurerm_subnet" "pod-subnet" {
+  count = var.aks_cluster_qty
+
+  address_prefixes     = [var.vnet_address_space[count.index].pod_cidr]
+  name                 = "pod-subnet"
+  resource_group_name  = azurerm_resource_group.aks-lab-rg[count.index].name
+  virtual_network_name = azurerm_virtual_network.vnet[count.index].name
+
+  lifecycle {
+    ignore_changes = [delegation]
+  }
 }
 
 # Azure Subnet Creation for AKS - PODs
@@ -86,12 +100,9 @@ resource "azurerm_route_table" "aks-subnet-rt" {
   location            = var.azure_r1_location
   name                = "azr-${var.azure_r1_location_short}-aks-subnet-${count.index}-rt"
   resource_group_name = azurerm_resource_group.aks-lab-rg[count.index].name
-  route {
-    address_prefix = "0.0.0.0/0"
-    name           = "InternetRouteBlackHole"
-    next_hop_type  = "None"
-  }
-
+  # No static routes: Aviatrix spoke gateway programs the default route
+  # (private_route_table_config in spoke.tf). Ignore route drift so Terraform
+  # does not remove routes owned by the controller.
   lifecycle {
     ignore_changes = [
       route,
@@ -107,6 +118,14 @@ resource "azurerm_subnet_route_table_association" "aks-subnet-rt-assoc" {
   subnet_id      = azurerm_subnet.aks-subnet[count.index].id
 }
 
+# Azure Subnet Route Table Association for AKS - POD Subnet (same RT as nodes)
+resource "azurerm_subnet_route_table_association" "pod-subnet-rt-assoc" {
+  count = var.aks_cluster_qty
+
+  route_table_id = azurerm_route_table.aks-subnet-rt[count.index].id
+  subnet_id      = azurerm_subnet.pod-subnet[count.index].id
+}
+
 # # Azure Kubernetes Cluster Creation
 resource "azurerm_kubernetes_cluster" "k8s" {
   count = var.aks_cluster_qty
@@ -115,6 +134,8 @@ resource "azurerm_kubernetes_cluster" "k8s" {
   name                = "aks-clust-${count.index}"
   resource_group_name = azurerm_resource_group.aks-lab-rg[count.index].name
   dns_prefix          = "ananableu"
+  kubernetes_version  = var.kubernetes_version
+  oidc_issuer_enabled = true # enabled by default by AKS
 
 
   identity {
@@ -126,8 +147,11 @@ resource "azurerm_kubernetes_cluster" "k8s" {
     # vm_size    = "Standard_B2s_v2"
     node_count                  = var.node_count
     temporary_name_for_rotation = "temp"
+    upgrade_settings {
+      max_surge = "10%"
+    }
     # Pod subnet
-    pod_subnet_id = azurerm_subnet.aks-subnet[count.index].id
+    pod_subnet_id = azurerm_subnet.pod-subnet[count.index].id
     # Node pool subnet
     vnet_subnet_id = azurerm_subnet.aks-subnet[count.index].id
   }
@@ -148,11 +172,21 @@ resource "azurerm_kubernetes_cluster" "k8s" {
   }
 
   depends_on = [
-    module.azr_r1_spoke_aks
+    module.azr_r1_spoke_aks,
+    azurerm_subnet_route_table_association.pod-subnet-rt-assoc
   ]
 }
 
 output "kube_config" {
   value     = azurerm_kubernetes_cluster.k8s
   sensitive = true
+}
+
+# BYO VNet: cluster identity needs network rights on the VNet to create internal load balancers
+resource "azurerm_role_assignment" "aks-network-contributor" {
+  count = var.aks_cluster_qty
+
+  scope                = azurerm_virtual_network.vnet[count.index].id
+  role_definition_name = "Network Contributor"
+  principal_id         = azurerm_kubernetes_cluster.k8s[count.index].identity[0].principal_id
 }

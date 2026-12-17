@@ -1,7 +1,7 @@
 // DEV SPOKE in R1
 module "azr_r1_spoke_aks" {
   source  = "terraform-aviatrix-modules/mc-spoke/aviatrix"
-  version = "1.6.1"
+  version = "10.1.0"
   count   = var.aks_cluster_qty
 
   cloud            = "Azure"
@@ -11,12 +11,17 @@ module "azr_r1_spoke_aks" {
   use_existing_vpc = true
   region           = var.azure_r1_location
   account          = var.azure_account
-  transit_gw       = data.tfe_outputs.dataplane.values.transit_we.transit_gateway.gw_name
+  transit_gw       = "azr-ci-transit-avx"
   ha_gw            = false
   //network_domain = aviatrix_segmentation_network_domain.dev_nd.domain_name
   single_ip_snat = true
   single_az_ha   = false
   resource_group = azurerm_resource_group.aks-lab-rg[count.index].name
+
+  # Egress: Aviatrix programs the default route in the AKS node subnet route table
+  private_route_table_config = [
+    "${azurerm_route_table.aks-subnet-rt[count.index].name}:${azurerm_resource_group.aks-lab-rg[count.index].name}",
+  ]
 
   depends_on = [
     # azurerm_subnet_route_table_association.pod-subnet-rt-assoc,
