@@ -75,3 +75,25 @@ variable "controller_fqdn" {
   description = "FQDN or IP of the Aviatrix Controller"
   sensitive   = true
 }
+
+variable "kubernetes_version" {
+  type        = string
+  description = "AKS Kubernetes version (minor, e.g. 1.37 picks latest patch)."
+  default     = "1.37"
+}
+
+variable "azure_subscription_id" {
+  type = string
+}
+
+variable "enable_cilium_cluster" {
+  type        = bool
+  description = "Deploy a second AKS cluster (Azure CNI powered by Cilium) in the first cluster's VNet"
+  default     = true
+}
+
+variable "cilium_pod_cidr" {
+  type        = string
+  description = "Extra VNet address space used as pod subnet by the Cilium cluster (pods get VNet IPs)"
+  default     = "100.65.0.0/16"
+}
